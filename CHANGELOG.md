@@ -76,6 +76,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   ($TZ or /etc/localtime) instead of a fixed UTC offset, which was wrong
   across DST changes.
 
+- Login now signs in the way Zepp's website does. The previous login still
+  named the phone app in places, and restarting the phone app ended the
+  connection, about once a day. A stable device id is no longer needed, since
+  the website sends none.
+- Hosted mode confirms a 401 before ending a sign-in, and logs which route
+  was rejected without personal data.
 - Login no longer registers the app token under `com.huami.midong`, the real
   Zepp Android app's package id. Huami's backend appears to key an active
   session by `(user, app_name)`, so logging in as the phone's own app evicted
