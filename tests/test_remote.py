@@ -34,6 +34,9 @@ class FakeZepp:
     def __init__(self):
         self.logins, self.devices, self.ended = [], [], set()
         self.failure = None
+        self.flaky = 0  # how many requests to reject before recovering
+        self.closed_routes, self.broken_routes = set(), set()
+        self.paths = []
 
     def login(self, http, email, password, country="US", device=None):
         self.logins.append(email)
@@ -48,8 +51,14 @@ class FakeZepp:
 
     def answer(self, request):
         token = request.headers["apptoken"]
-        if token in self.ended:
-            return httpx.Response(401, json={})
+        self.paths.append(request.url.path)
+        if request.url.path in self.broken_routes:
+            return httpx.Response(503)
+        if (token in self.ended or self.flaky > 0
+                or request.url.path in self.closed_routes):
+            self.flaky -= 1
+            return httpx.Response(401, json={
+                "code": "0102", "message": f"private {token}"})
         time.sleep(0.01)  # let requests from different people overlap
         return httpx.Response(200, json={"token": token, "host": request.url.host})
 
@@ -65,6 +74,7 @@ def zepp(monkeypatch):
     monkeypatch.setattr(auth, "login", fake.login)
     monkeypatch.setattr(api.httpx, "Client", Client)
     monkeypatch.setenv("ZEPP_MIN_REQUEST_INTERVAL", "0")
+    monkeypatch.setattr(remote, "RETRY_DELAY", 0)
     # An account in the environment must never be used for someone's request.
     monkeypatch.setenv("ZEPP_EMAIL", "operator@example.com")
     monkeypatch.setenv("ZEPP_PASSWORD", "operator-password")
@@ -277,6 +287,42 @@ def test_zepp_ending_the_sign_in_asks_the_person_to_reconnect(web, zepp):
     assert refresh(web, client, ann).status_code == 400
     assert len(zepp.logins) == logins
     assert call(web, bob["access_token"])["seen"]["token"] == "token-bob"
+
+
+def test_a_passing_401_does_not_end_the_sign_in(web, zepp):
+    client, ann = connect(web)
+    zepp.flaky = 1
+    assert call(web, ann["access_token"])["seen"]["token"] == "token-ann"
+    assert zepp.paths == ["/who", "/who"]
+    assert refresh(web, client, ann).status_code == 200
+
+
+def test_one_closed_route_does_not_end_the_sign_in(web, zepp):
+    client, ann = connect(web)
+    zepp.closed_routes.add("/who")
+    assert "rejected" in call(web, ann["access_token"])["note"]
+    assert zepp.paths == ["/who", "/who", remote.PROBE]
+    assert refresh(web, client, ann).status_code == 200
+
+
+def test_a_failed_check_does_not_end_the_sign_in(web, zepp):
+    client, ann = connect(web)
+    zepp.ended.add("token-ann")
+    zepp.broken_routes.add(remote.PROBE)
+    call(web, ann["access_token"])
+    assert refresh(web, client, ann).status_code == 200
+
+
+def test_rejections_are_logged_without_personal_data(zepp, caplog):
+    zepp.ended.add("secret-token")
+    person = remote.HostedClient(auth.Credential(
+        "secret-token", "uid-778", "us.zepp.test", "US", time.time() + 86400 * 20))
+    person.get("/users/uid-778/events", {"from": "2026-12-29"})
+    assert person.ended
+    assert "route=us.zepp.test/users/{uid}/events" in caplog.text
+    assert "code=0102" in caplog.text and "days_left=20.0" in caplog.text
+    for private in ("secret-token", "uid-778", "2026-12-29", "private"):
+        assert private not in caplog.text
 
 
 def test_nothing_outlives_the_zepp_sign_in(web, monkeypatch):
