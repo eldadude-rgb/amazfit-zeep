@@ -19,6 +19,7 @@ import hmac
 import json
 import logging
 import os
+import re
 import secrets
 import threading
 import time
@@ -51,7 +52,7 @@ from starlette.responses import JSONResponse, RedirectResponse, Response
 
 from . import auth, context, events, login_page
 from .auth import Credential, LoginError
-from .client import ZeppClient
+from .client import Outcome, ZeppClient
 from .vault import Throttle, Vault, b64
 
 log = logging.getLogger("zepp_mcp.remote")
@@ -65,6 +66,11 @@ MIN_SECRET = 32
 
 # People whose clients (and in-memory response caches) are kept warm.
 MAX_WARM_CLIENTS = 32
+
+# A 401 is repeated after this pause, then checked against a route that every
+# account can read, before the sign-in is treated as over.
+RETRY_DELAY = 2.0
+PROBE = "/huami.health.getUserInfo.json"
 
 RECONNECT = ("The Zepp sign-in for this connection has ended. Disconnect and "
              "reconnect the Zepp connector to sign in again.")
@@ -112,22 +118,55 @@ def canonical_zone(name: str) -> str | None:
 
 class HostedClient(ZeppClient):
     """A client for one signed-in person. It holds no password, so when Zepp
-    ends the sign-in the person has to connect again."""
+    ends the sign-in the person has to connect again. That is permanent, so
+    one 401 is not taken as proof of it."""
 
     def __init__(self, credential: Credential) -> None:
         # Its own HTTP client: a shared one would carry cookies between people.
         super().__init__("", "")
         self._credential = credential
         self.ended = False
+        self._verdict_lock = threading.Lock()
 
     def credential(self) -> Credential:
         if self.ended or self._credential is None or self._credential.expired:
             raise LoginError(RECONNECT)
         return self._credential
 
-    def _reauthenticate(self) -> Credential:
-        self.ended = True
-        raise LoginError(RECONNECT)
+    def _rejected(self, credential: Credential, path: str,
+                  params: dict[str, Any], outcome: Outcome) -> Outcome:
+        # Tools run on separate threads; let one of them reach the verdict.
+        with self._verdict_lock:
+            if not self.ended:
+                self._log("rejected, retrying", credential, path, outcome)
+                time.sleep(RETRY_DELAY)
+                outcome = self._request(credential, path, params)
+                if outcome.http_status != 401:
+                    self._log("retry was not rejected", credential, path, outcome)
+                    return outcome
+                probe = self._request(credential, PROBE, {})
+                if probe.http_status != 401:
+                    self._log("only this route is rejected, or the check "
+                              "failed; keeping the sign-in",
+                              credential, path, probe)
+                    return outcome
+                self.ended = True
+                self._log("sign-in has ended", credential, path, probe)
+        return Outcome("error", 401, note=RECONNECT, error_kind="unauthorized")
+
+    @staticmethod
+    def _log(event: str, credential: Credential, path: str,
+             outcome: Outcome) -> None:
+        """Names the route and Zepp's error code. Never the token, the user
+        id, the query (it holds dates) or the response body."""
+        if credential.user_id:
+            path = path.replace(credential.user_id, "{uid}")
+        code = (re.search(r'"code"\s*:\s*"?(-?\w{1,12})\b', outcome.note or "")
+                if outcome.status == "error" else None)
+        log.warning("Zepp 401: %s. route=%s%s status=%s code=%s days_left=%.1f",
+                    event, credential.region_host, path, outcome.http_status,
+                    code.group(1) if code else "-",
+                    (credential.expires_at - time.time()) / 86400)
 
 
 class People:

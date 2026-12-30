@@ -274,17 +274,22 @@ class ZeppClient:
         credential = self.credential()
         outcome = self._request(credential, path, params)
         if outcome.http_status == 401:
-            try:
-                credential = self._reauthenticate()
-            except LoginError as exc:
-                return Outcome("error", 401, note=str(exc),
-                               error_kind="unauthorized")
-            outcome = self._request(credential, path, params)
+            outcome = self._rejected(credential, path, params, outcome)
 
         # Errors are never cached: a transient 500 must not stick.
         if outcome.status in ("ok", "no_data"):
             self._cache_put(key, outcome, _cache_ttl(params, outcome.status))
         return outcome
+
+    def _rejected(self, credential: Credential, path: str,
+                  params: dict[str, Any], outcome: Outcome) -> Outcome:
+        """Answer a 401: sign in again once, then repeat the request."""
+        try:
+            credential = self._reauthenticate()
+        except LoginError as exc:
+            return Outcome("error", 401, note=str(exc),
+                           error_kind="unauthorized")
+        return self._request(credential, path, params)
 
     def _cache_get(self, key: tuple[Any, ...]) -> Outcome | None:
         if self._cache is None:
