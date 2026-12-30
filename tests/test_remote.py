@@ -32,15 +32,14 @@ CHALLENGE = base64.urlsafe_b64encode(
 
 class FakeZepp:
     def __init__(self):
-        self.logins, self.devices, self.ended = [], [], set()
+        self.logins, self.ended = [], set()
         self.failure = None
         self.flaky = 0  # how many requests to reject before recovering
         self.closed_routes, self.broken_routes = set(), set()
         self.paths = []
 
-    def login(self, http, email, password, country="US", device=None):
+    def login(self, http, email, password, country="US"):
         self.logins.append(email)
-        self.devices.append(device)
         if self.failure:
             raise self.failure
         if password != GOOD:
@@ -203,13 +202,6 @@ def test_today_follows_the_person_not_the_server(web):
     _, west = connect(web, email="west@example.com", tz="Pacific/Pago_Pago")  # -11
     assert (call(web, east["access_token"])["today"]
             > call(web, west["access_token"])["today"])
-
-
-def test_signing_in_again_is_the_same_device_to_zepp(web, zepp):
-    connect(web)
-    connect(web, email=" ANN@example.com ")
-    connect(web, email="bob@example.com")
-    assert zepp.devices[0] == zepp.devices[1] != zepp.devices[2]
 
 
 # -- separation --------------------------------------------------------------

@@ -1,100 +1,110 @@
-"""Tests for the session-collision fix (GitHub issue #5).
+"""Tests for the sign-in, against a stand-in for Zepp's website.
 
-Login previously registered the app token under `com.huami.midong` -- the
-real Zepp Android app's package id -- with a freshly randomized device_id on
-every call. Huami's backend appears to key an active session by
-`(user, app_name)`, so this looked like the phone's own app logging in from
-a new device each time, and evicted the phone's session. These tests pin
-the two properties that avoid that collision: a non-colliding app_name, and
-a device_id that stays stable across repeated logins.
+The property that matters most: nothing sent may name the phone app. When it
+did, the phone app and this client kept ending each other's sessions.
 """
 
 from __future__ import annotations
 
-from pathlib import Path
-from typing import Any
+import time
+from urllib.parse import parse_qs
 
+import httpx
 import pytest
 
 from zepp_mcp import auth
 
-
-class _FakeResponse:
-    def __init__(self, headers: dict[str, str] | None = None,
-                 status_code: int = 200, json_data: dict[str, Any] | None = None):
-        self.headers = headers or {}
-        self.status_code = status_code
-        self._json = json_data
-
-    def json(self) -> dict[str, Any]:
-        if self._json is None:
-            raise ValueError("no json body")
-        return self._json
+PHONE_APPS = ("midong", "hmwatchmanager")
 
 
-class _FakeClient:
-    """Stands in for httpx.Client; records every POST for inspection."""
+class Site:
+    def __init__(self):
+        self.requests = []
+        self.step1 = httpx.Response(200, json={
+            "access": "one-time-code", "region": "us-west-2", "expiration": 5})
+        self.cookies = ["apptoken=tok-1; Path=/; Domain=huami.com",
+                        "userid=42; Path=/; Domain=huami.com"]
+        self.domains = [{"host": "api-mifit.zepp.com",
+                         "cnames": ["api-mifit-us2.zepp.com"]}]
 
-    def __init__(self, responses: list[_FakeResponse]):
-        self._responses = list(responses)
-        self.calls: list[tuple[str, dict[str, Any]]] = []
+    def __call__(self, request):
+        self.requests.append(request)
+        if request.url.path.startswith("/registrations/"):
+            return self.step1
+        if request.url.path.endswith("/callback"):
+            return httpx.Response(302, headers=[
+                ("location", "https://user.huami.com"),
+                *(("set-cookie", c) for c in self.cookies)])
+        assert request.url.path == "/d"
+        return httpx.Response(200, json=self.domains)
 
-    def post(self, url: str, **kwargs: Any) -> _FakeResponse:
-        self.calls.append((url, kwargs))
-        return self._responses.pop(0)
-
-
-def _step1_ok() -> _FakeResponse:
-    return _FakeResponse(headers={
-        "location": "https://s3-us-west-2.amazonaws.com/hm-registration/"
-                     "successsignin.html?access=one-time-code&state=REDIRECTION",
-    })
-
-
-def _step2_ok(app_token: str = "tok-1", user_id: str = "42") -> _FakeResponse:
-    return _FakeResponse(json_data={
-        "token_info": {"app_token": app_token, "user_id": user_id, "app_ttl": 100},
-        "regist_info": {"country_code": "US"},
-        "domains": [],
-    })
-
-
-@pytest.fixture(autouse=True)
-def _isolated_cache(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    monkeypatch.setenv("ZEPP_TOKEN_CACHE", str(tmp_path / "token.json"))
+    def login(self, email="e+x@example.com"):
+        with httpx.Client(transport=httpx.MockTransport(self)) as client:
+            credential = auth.login(client, email, "p&w")
+            assert not client.cookies
+            return credential
 
 
-def test_login_does_not_use_the_phone_apps_identity():
-    client = _FakeClient([_step1_ok(), _step2_ok()])
-
-    auth.login(client, "e@example.com", "pw")
-
-    _, step2_kwargs = client.calls[1]
-    assert step2_kwargs["data"]["app_name"] != "com.huami.midong"
-    assert step2_kwargs["data"]["app_name"] == auth._CLIENT_APP_NAME
+@pytest.fixture
+def site():
+    return Site()
 
 
-def test_device_id_is_stable_across_separate_logins():
-    first = _FakeClient([_step1_ok(), _step2_ok()])
-    auth.login(first, "e@example.com", "pw")
-    first_device_id = first.calls[1][1]["data"]["device_id"]
-
-    second = _FakeClient([_step1_ok(), _step2_ok()])
-    auth.login(second, "e@example.com", "pw")
-    second_device_id = second.calls[1][1]["data"]["device_id"]
-
-    assert first_device_id == second_device_id
-
-
-def test_device_id_persists_to_disk_next_to_the_token_cache():
-    first_call = auth.device_id()
-    second_call = auth.device_id()
-
-    assert first_call == second_call
-    assert auth.device_id_path().read_text().strip() == first_call
+def test_login_returns_the_account_and_its_region(site):
+    credential = site.login()
+    assert credential.app_token == "tok-1"
+    assert credential.user_id == "42"
+    assert credential.region_host == "api-mifit-us2.zepp.com"
+    first, second, third = site.requests
+    assert first.url.raw_path == b"/registrations/e%2Bx%40example.com/tokens"
+    assert parse_qs(first.content.decode())["password"] == ["p&w"]
+    assert second.url.params["access"] == "one-time-code"
+    assert third.headers["apptoken"] == "tok-1"
 
 
-def test_device_id_is_ephemeral_when_caching_is_disabled(monkeypatch: pytest.MonkeyPatch):
-    monkeypatch.setenv("ZEPP_TOKEN_CACHE", "off")
+def test_login_never_names_the_phone_app(site):
+    site.login()
+    for request in site.requests:
+        sent = f"{request.url} {request.headers.raw} {request.content!r}"
+        assert not any(name in sent for name in PHONE_APPS)
+    assert not any(name in str(auth.DATA_HEADERS) for name in PHONE_APPS)
 
-    assert auth.device_id() != auth.device_id()
+
+@pytest.mark.parametrize(("attributes", "days"), [
+    ("", 30), ("; Max-Age=3600", 30), ("; Max-Age=864000", 10)])
+def test_a_believable_cookie_lifetime_is_used(site, attributes, days):
+    site.cookies[0] += attributes
+    left = site.login().expires_at - time.time()
+    assert left == pytest.approx(days * 86400, abs=60)
+
+
+@pytest.mark.parametrize("domains", [
+    [], {"error_code": "0100"},
+    [{"host": "api-mifit.zepp.com", "cnames": ["evil.example.com"]}],
+    [{"host": "api-mifit.zepp.com", "cnames": ["evil.example/.zepp.com"]}]])
+def test_an_unusable_region_falls_back_to_the_global_host(site, domains):
+    site.domains = domains
+    assert site.login().region_host == "api-mifit.zepp.com"
+
+
+def test_a_refused_password_is_tried_once_and_counted(site):
+    site.step1 = httpx.Response(200, json={"error": "401", "attempts": 3})
+    with pytest.raises(auth.LoginError, match="attempt 3 of 10") as caught:
+        site.login()
+    assert caught.value.rejected and caught.value.attempts == "3"
+    assert len(site.requests) == 1
+    assert "p&w" not in str(caught.value)
+
+
+def test_an_outage_is_not_counted_as_a_bad_password(site):
+    site.step1 = httpx.Response(502, text="<html>")
+    with pytest.raises(auth.LoginError) as caught:
+        site.login()
+    assert not caught.value.rejected
+
+
+def test_a_refused_exchange_does_not_leak_the_code(site):
+    site.cookies = ["error=0100; Path=/; Domain=huami.com"]
+    with pytest.raises(auth.LoginError, match="HTTP 302") as caught:
+        site.login()
+    assert "one-time-code" not in str(caught.value)
