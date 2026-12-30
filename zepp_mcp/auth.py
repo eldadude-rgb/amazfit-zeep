@@ -2,25 +2,21 @@
 
 Differences from the recon spike, all of them forced by what the spike found:
 
-* One login attempt, never a loop. The step-1 redirect carries
-  `attempts=N&max_attempts=10`, and that counter is shared across every host
-  and region -- so a retry loop walks the account toward a lockout. The spike
-  also showed the `region` parameter is ignored at step 1, which made the
-  five-variant matrix five identical requests.
-* The region host is read from the login response's `domains` block rather
-  than probed. The server returns the account's real region; we never guess.
+* One login attempt, never a loop. A refusal reports how many of 10 attempts
+  are used, and that counter is shared across every host and region -- so a
+  retry loop walks the account toward a lockout.
+* The region host comes from Zepp's domain route, which knows the account's
+  real region; we never guess.
 * The token is cached, so a server restart does not mean a fresh login. Only
   the credential is cached. No health data is ever written to disk.
 
-Step 2's `app_name` is deliberately NOT `com.huami.midong` (the real Zepp
-Android app's package id). Huami's backend appears to key a session by
-`(user, app_name)`: logging in under the phone app's own identity evicts the
-phone's active session (see GitHub issue #5). We instead identify as the
-retired Mi Fit client id, `com.xiaomi.hm.health`, which other unofficial
-Huami API clients (e.g. micw/hacking-mifit-api) use successfully without
-this collision. `device_id` is likewise held stable across logins rather
-than randomized, so we don't look like a new device registering every time
-the cached token expires.
+Sign-in follows Zepp's own website (user.huami.com), not its phone app. The
+previous login named the phone app in step 1's headers and in step 2's
+`source`, and the phone app ended our session each time it started afresh.
+Checked on one account on 2026-12-30: the previous login's token was refused
+after one restart of the phone app; a website token still worked after three.
+(The reverse, our login evicting the phone, is GitHub issue #5.) So nothing
+here may identify as `com.huami.midong` or `com.huami.watch.hmwatchmanager`.
 """
 
 from __future__ import annotations
@@ -28,43 +24,37 @@ from __future__ import annotations
 import datetime as dt
 import json
 import os
+import re
 import time
 import urllib.parse
-import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 import httpx
-from Crypto.Cipher import AES
-from Crypto.Util.Padding import pad
 
-_AES_KEY = b"xeNtBVqzDc6tuNTh"
-_AES_IV = b"MAAAYAAAAAAAAABg"
 _REDIRECT = "https://s3-us-west-2.amazonaws.com/hm-registration/successsignin.html"
 
-_AUTH_HOST = "api-user.zepp.com"
+_STEP1_URL = "https://api-user.huami.com/registrations/{account}/tokens"
+_STEP2_URL = "https://account.huami.com/v1/accounts/connect/huami/callback"
+_DOMAIN_URL = "https://account.huami.com/d"
 _DEFAULT_DATA_HOST = "api-mifit.zepp.com"
 
-# The app identity we register the token under at step 2. Must NOT be
-# "com.huami.midong" (the real Zepp app) -- see module docstring.
-_CLIENT_APP_NAME = "com.xiaomi.hm.health"
+# How we identify when signing in. Must NOT be the phone app -- see the
+# module docstring.
+_CLIENT_APP_NAME = "com.huami.webapp"
 
 _STEP1_HEADERS = {
-    "app_name": "com.huami.midong", "appname": "com.huami.midong",
-    "cv": "151689_9.12.5", "v": "2.0", "appplatform": "android_phone",
-    "vb": "202509151347", "vn": "9.12.5", "x-hm-ekv": "1",
-    "user-agent": "Zepp/9.12.5 (Pixel 4; Android 12; Density/2.75)",
-    "content-type": "application/x-www-form-urlencoded; charset=UTF-8",
+    "app_name": _CLIENT_APP_NAME,
+    "origin": "https://user.huami.com", "referer": "https://user.huami.com/",
 }
 
-_STEP2_HEADERS = {
-    "app_name": "com.huami.webapp", "appname": "com.huami.webapp",
-    "origin": "https://user.zepp.com", "referer": "https://user.zepp.com/",
-    "content-type": "application/x-www-form-urlencoded; charset=UTF-8",
-    "user-agent": "Mozilla/5.0 (X11; Linux x86_64; rv:133.0) "
-                  "Gecko/20100101 Firefox/133.0",
-}
+# Sent with every data request, as the website does.
+DATA_HEADERS = {"appPlatform": "web", "appname": "com.xiaomi.hm.health"}
+
+# The app_token's lifetime when Zepp does not state a believable one.
+_DEFAULT_TTL = 30 * 86400
+_MIN_TTL = 2 * 86400
 
 
 class LoginError(RuntimeError):
@@ -113,133 +103,94 @@ class Credential:
         )
 
 
-def _build_payload(email: str, password: str, country: str) -> bytes:
-    body = urllib.parse.urlencode({
-        "emailOrPhone": email, "password": password,
-        "state": "REDIRECTION", "client_id": "HuaMi",
-        "redirect_uri": _REDIRECT,
-        "region": "us-west-2", "token": ["access", "refresh"],
-        "country_code": country,
-    }, doseq=True).encode()
-    return AES.new(_AES_KEY, AES.MODE_CBC, iv=_AES_IV).encrypt(pad(body, AES.block_size))
+def _region_host(client: httpx.Client, app_token: str) -> str:
+    """The regional alias of the data host for this account.
 
-
-def _region_host(payload: dict[str, Any]) -> str:
-    """Pick the regional CNAME for the data host out of the login response.
-
-    The response carries a `domains` list mapping each logical host to its
-    regional alias, e.g. api-mifit.zepp.com -> api-mifit-us3.zepp.com.
+    The route answers with a list mapping each logical host to its aliases,
+    e.g. api-mifit.zepp.com -> api-mifit-us3.zepp.com.
     """
-    for entry in payload.get("domains") or []:
+    try:
+        entries = client.get(
+            _DOMAIN_URL, params={"dn": _DEFAULT_DATA_HOST},
+            headers={"apptoken": app_token}, timeout=20).json()
+    except (httpx.HTTPError, ValueError):
+        return _DEFAULT_DATA_HOST
+    for entry in entries if isinstance(entries, list) else []:
         if not isinstance(entry, dict) or entry.get("host") != _DEFAULT_DATA_HOST:
             continue
         cnames = entry.get("cnames") or []
-        if cnames and isinstance(cnames[0], str):
+        # The token goes to this host, so accept nothing outside Zepp.
+        if (cnames and isinstance(cnames[0], str)
+                and re.fullmatch(r"[a-z0-9-]+\.zepp\.com", cnames[0])):
             return cnames[0]
     return _DEFAULT_DATA_HOST
 
 
 def login(client: httpx.Client, email: str, password: str,
-          country: str = "US", device: str | None = None) -> Credential:
+          country: str = "US") -> Credential:
     """Two-step password login. Exactly one attempt at each step."""
     response = client.post(
-        f"https://{_AUTH_HOST}/v2/registrations/tokens",
-        content=_build_payload(email, password, country),
-        headers=_STEP1_HEADERS, follow_redirects=False, timeout=20,
+        _STEP1_URL.format(account=urllib.parse.quote(email, safe="")),
+        headers=_STEP1_HEADERS, follow_redirects=False, timeout=20, data={
+            "country_code": country, "password": password, "name": "",
+            "client_id": "HuaMi", "redirect_uri": _REDIRECT,
+            "state": "REDIRECTION", "token": "access", "json_response": "true",
+        },
     )
-    location = response.headers.get("location", "")
-    query = urllib.parse.parse_qs(urllib.parse.urlparse(location).query)
-    access_code = (query.get("access") or [None])[0]
+    try:
+        body = response.json()
+    except ValueError:
+        body = {}
+    if not isinstance(body, dict):
+        body = {}
+    access_code = body.get("access")
 
     if not access_code:
-        error = (query.get("error") or ["no access code returned"])[0]
-        attempts = (query.get("attempts") or [None])[0]
-        maximum = (query.get("max_attempts") or [None])[0]
+        error = body.get("error") or "no access code returned"
+        attempts = str(body["attempts"]) if body.get("attempts") else None
+        maximum = str(body.get("max_attempts") or 10)
         detail = f" (failed attempt {attempts} of {maximum})" if attempts else ""
         raise LoginError(
             f"Zepp login rejected the credentials: {error}{detail}. "
             "Check ZEPP_EMAIL and ZEPP_PASSWORD. This is not retried "
             "automatically -- repeated failures lock the account.",
             # No error code means Zepp failed, not that it judged the password.
-            rejected="error" in query or response.status_code in (400, 401, 403),
-            attempts=attempts, maximum=maximum,
+            rejected="error" in body or response.status_code in (400, 401, 403),
+            attempts=attempts, maximum=maximum if attempts else None,
         )
 
-    # Step 2: exchange the one-time code for a long-lived app token.
-    response = client.post(
-        f"https://{_DEFAULT_DATA_HOST}/v2/client/login",
-        timeout=20, headers=_STEP2_HEADERS, data={
-            "code": access_code, "device_id": device or device_id(),
-            "grant_type": "access_token", "third_name": "huami",
-            "app_name": _CLIENT_APP_NAME, "country_code": country,
-            "device_model": "android_phone", "app_version": "9.12.5",
-            "allow_registration": "false", "lang": "en",
-            "dn": "api-mifit.zepp.com,api-user.zepp.com,"
-                  "api-watch.zepp.com,auth.zepp.com",
-            "source": "com.huami.watch.hmwatchmanager:9.12.5:151689",
+    # Step 2: exchange the one-time code. The token comes back in cookies on
+    # a redirect to the website, which is not followed.
+    response = client.get(
+        _STEP2_URL, follow_redirects=False, timeout=20, params={
+            "appname": _CLIENT_APP_NAME,
+            "state": "allow_registration=false&REDIRECTION",
+            "region": body.get("region", ""), "access": access_code,
+            "expiration": body.get("expiration", ""),
         },
     )
-    try:
-        payload = response.json()
-    except ValueError:
-        raise LoginError(
-            f"Token exchange returned HTTP {response.status_code} with a "
-            "non-JSON body."
-        ) from None
-
-    token_info = payload.get("token_info") or {}
-    app_token = token_info.get("app_token")
-    if not app_token:
+    cookies = {cookie.name: cookie for cookie in response.cookies.jar}
+    client.cookies.clear()
+    if not {"apptoken", "userid"} <= cookies.keys():
         raise LoginError(
             f"Token exchange returned HTTP {response.status_code} but no "
-            f"app_token (result={payload.get('result')!r})."
-        )
+            "app_token.")
+    app_token = str(cookies["apptoken"].value)
 
-    # app_ttl is the app_token's lifetime in seconds; observed at 2592000 (30
-    # days). `ttl` is the longer-lived login_token and is not what we hold.
-    ttl = int(token_info.get("app_ttl") or 0) or 2592000
-    regist = payload.get("regist_info") or {}
+    # A cookie may be told to go sooner than the token it holds, so a short
+    # life is not believed. If the token ends early, Zepp answers 401.
+    now = time.time()
+    expires_at = float(cookies["apptoken"].expires or 0)
+    if expires_at < now + _MIN_TTL:
+        expires_at = now + _DEFAULT_TTL
 
     return Credential(
         app_token=app_token,
-        user_id=str(token_info.get("user_id", "")),
-        region_host=_region_host(payload),
-        country_code=regist.get("country_code") or country,
-        expires_at=time.time() + ttl,
+        user_id=str(cookies["userid"].value),
+        region_host=_region_host(client, app_token),
+        country_code=country,
+        expires_at=expires_at,
     )
-
-
-# --------------------------------------------------------------------------
-# Device identity
-# --------------------------------------------------------------------------
-
-def device_id_path() -> Path:
-    return cache_path().with_name("device_id")
-
-
-def device_id() -> str:
-    """A stable per-install device id, persisted next to the token cache.
-
-    Not a secret, just an opaque identifier -- kept stable across logins so
-    a re-login (e.g. after the cached token expires or a 401) doesn't look
-    like a new device registering under the account. See the module
-    docstring for why that matters.
-    """
-    if not cache_enabled():
-        return str(uuid.uuid4())
-    path = device_id_path()
-    if path.is_file():
-        cached = path.read_text().strip()
-        if cached:
-            return cached
-    new_id = str(uuid.uuid4())
-    try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(new_id)
-        path.chmod(0o600)
-    except OSError:
-        pass  # Falls back to a fresh id next call; not a secret, not fatal.
-    return new_id
 
 
 # --------------------------------------------------------------------------

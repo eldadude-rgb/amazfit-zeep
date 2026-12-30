@@ -23,7 +23,6 @@ import re
 import secrets
 import threading
 import time
-import uuid
 from collections import OrderedDict
 from typing import Any
 from urllib.parse import urlsplit
@@ -284,12 +283,9 @@ class ZeppProvider(
         return self._vault.mac("account", email.strip().lower())
 
     def zepp_login(self, email: str, password: str) -> Credential:
-        """Blocking. The device id is stable per account so that signing in
-        again does not look like another new phone."""
-        digest = hashlib.sha256(b"device" + self.account_key(email).encode()).digest()
-        device = str(uuid.UUID(bytes=digest[:16], version=4))
+        """Blocking."""
         with httpx.Client(timeout=20) as http:
-            return auth.login(http, email.strip(), password, device=device)
+            return auth.login(http, email.strip(), password)
 
     def finish_login(self, request: dict[str, Any], credential: Credential,
                      zone: str) -> str:

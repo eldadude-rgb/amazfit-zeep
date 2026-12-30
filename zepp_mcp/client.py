@@ -26,7 +26,15 @@ from typing import Any
 import httpx
 
 from . import context
-from .auth import Credential, LoginError, clear_cached, load_cached, login, save_cached
+from .auth import (
+    DATA_HEADERS,
+    Credential,
+    LoginError,
+    clear_cached,
+    load_cached,
+    login,
+    save_cached,
+)
 
 
 @dataclass
@@ -339,7 +347,7 @@ class ZeppClient:
         self.requests_sent += 1
         try:
             response = self._client.get(
-                url, headers={"apptoken": credential.app_token},
+                url, headers={**DATA_HEADERS, "apptoken": credential.app_token},
                 params=params or {},
             )
         except httpx.HTTPError as exc:
